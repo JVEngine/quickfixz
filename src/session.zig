@@ -41,6 +41,8 @@ pub const Session = struct {
     last_received_ms: i64 = 0,
     test_request_pending: bool = false,
     outbox: std.ArrayList([]u8),
+    /// Every sent frame by sequence number, used to answer ResendRequests.
+    sent: std.AutoHashMap(u64, []u8),
 
     pub fn init(allocator: Allocator, config: Config, callbacks: Callbacks) Session {
         return .{
@@ -48,12 +50,16 @@ pub const Session = struct {
             .config = config,
             .callbacks = callbacks,
             .outbox = std.ArrayList([]u8).init(allocator),
+            .sent = std.AutoHashMap(u64, []u8).init(allocator),
         };
     }
 
     pub fn deinit(self: *Session) void {
         for (self.outbox.items) |frame| self.allocator.free(frame);
         self.outbox.deinit();
+        var it = self.sent.valueIterator();
+        while (it.next()) |frame| self.allocator.free(frame.*);
+        self.sent.deinit();
     }
 
     /// Pops the oldest frame awaiting transmission. Caller owns the result.
@@ -202,22 +208,62 @@ pub const Session = struct {
         self.next_target_seq = new_seq;
     }
 
-    /// Answers the requested range with one admin gap fill. Application
-    /// messages are not persisted yet, so the counterparty is told to skip
-    /// ahead rather than receiving the original messages.
+    /// Replays the requested range from the sent-message store. Application
+    /// messages are resent with PossDupFlag(43)=Y and OrigSendingTime(122);
+    /// runs of administrative messages (or missing ones) become gap fills.
     fn handleResendRequest(self: *Session, now_ms: i64, msg: *const Message) !void {
         const begin = try parseU64(msg.get(7) orelse return error.MissingField);
-        if (begin == 0 or begin >= self.next_sender_seq) return;
+        const end_raw = try parseU64(msg.get(16) orelse "0");
+        if (self.next_sender_seq == 1) return;
+        const last = self.next_sender_seq - 1;
+        const end = if (end_raw == 0 or end_raw > last) last else end_raw;
+        if (begin == 0 or begin > end) return;
+
+        var gap_start: ?u64 = null;
+        var seq = begin;
+        while (seq <= end) : (seq += 1) {
+            var original: ?Message = null;
+            defer if (original) |*m| m.deinit();
+            if (self.sent.get(seq)) |frame| {
+                var m = try Message.parse(self.allocator, frame);
+                if (isAdmin(m.get(35).?)) {
+                    m.deinit();
+                } else {
+                    original = m;
+                }
+            }
+            if (original) |*m| {
+                if (gap_start) |start| {
+                    try self.queueGapFill(now_ms, start, seq);
+                    gap_start = null;
+                }
+                try self.resendApp(now_ms, seq, m);
+            } else if (gap_start == null) {
+                gap_start = seq;
+            }
+        }
+        if (gap_start) |start| try self.queueGapFill(now_ms, start, end + 1);
+    }
+
+    fn queueGapFill(self: *Session, now_ms: i64, start: u64, new_seq: u64) !void {
         var buf: [20]u8 = undefined;
-        const new_seq = try std.fmt.bufPrint(&buf, "{d}", .{self.next_sender_seq + 1});
-        const resume_seq = self.next_sender_seq;
-        self.next_sender_seq = begin;
-        errdefer self.next_sender_seq = resume_seq;
-        try self.sendRaw(now_ms, "4", &.{
+        const text = try std.fmt.bufPrint(&buf, "{d}", .{new_seq});
+        _ = try self.queue(now_ms, start, "4", &.{
             .{ .tag = 123, .value = @constCast("Y") },
-            .{ .tag = 36, .value = @constCast(new_seq) },
-        }, true);
-        self.next_sender_seq = resume_seq + 1;
+            .{ .tag = 36, .value = @constCast(text) },
+        }, true, null);
+    }
+
+    fn resendApp(self: *Session, now_ms: i64, seq: u64, original: *const Message) !void {
+        var body = std.ArrayList(Message.Field).init(self.allocator);
+        defer body.deinit();
+        for (original.fields.items) |f| {
+            switch (f.tag) {
+                35, 49, 56, 34, 43, 52, 122 => {},
+                else => try body.append(f),
+            }
+        }
+        _ = try self.queue(now_ms, seq, original.get(35).?, body.items, true, original.get(52));
     }
 
     fn sendLogon(self: *Session, now_ms: i64) !void {
@@ -242,26 +288,45 @@ pub const Session = struct {
     }
 
     fn sendRaw(self: *Session, now_ms: i64, msg_type: []const u8, body: []const Message.Field, poss_dup: bool) !void {
+        const frame = try self.queue(now_ms, self.next_sender_seq, msg_type, body, poss_dup, null);
+        // The store keeps its own copy so resends survive the caller freeing the outbound frame.
+        const stored = try self.allocator.dupe(u8, frame);
+        errdefer self.allocator.free(stored);
+        if (try self.sent.fetchPut(self.next_sender_seq, stored)) |old| self.allocator.free(old.value);
+        self.next_sender_seq += 1;
+    }
+
+    /// Encodes a frame with an explicit sequence number and appends it to the outbox.
+    fn queue(self: *Session, now_ms: i64, seq: u64, msg_type: []const u8, body: []const Message.Field, poss_dup: bool, orig_sending_time: ?[]const u8) ![]const u8 {
         var msg = try Message.init(self.allocator, self.config.begin_string);
         defer msg.deinit();
         var seq_buf: [20]u8 = undefined;
-        const seq = try std.fmt.bufPrint(&seq_buf, "{d}", .{self.next_sender_seq});
+        const seq_text = try std.fmt.bufPrint(&seq_buf, "{d}", .{seq});
         var time_buf: [17]u8 = undefined;
         try msg.add(35, msg_type);
         try msg.add(49, self.config.sender_comp_id);
         try msg.add(56, self.config.target_comp_id);
-        try msg.add(34, seq);
+        try msg.add(34, seq_text);
         if (poss_dup) try msg.add(43, "Y");
         try msg.add(52, formatTime(&time_buf, @divFloor(now_ms, 1000)));
+        if (orig_sending_time) |t| try msg.add(122, t);
         for (body) |field| try msg.add(field.tag, field.value);
 
         const frame = try msg.encode(self.allocator);
         errdefer self.allocator.free(frame);
         try self.outbox.append(frame);
-        self.next_sender_seq += 1;
         self.last_sent_ms = now_ms;
+        return frame;
     }
 };
+
+fn isAdmin(msg_type: []const u8) bool {
+    if (msg_type.len != 1) return false;
+    return switch (msg_type[0]) {
+        'A', '0', '1', '2', '3', '4', '5' => true,
+        else => false,
+    };
+}
 
 fn parseU64(text: []const u8) !u64 {
     return std.fmt.parseInt(u64, text, 10) catch error.InvalidSequenceNumber;
@@ -438,7 +503,7 @@ test "rejects mismatched comp ids and pre-logon traffic" {
     try testing.expectError(error.UnexpectedMessage, pump(&b, &a, 0));
 }
 
-test "resend request is answered with a gap fill" {
+test "resend request replays app messages and gap-fills admin messages" {
     var ic = TestCtx{};
     var ac = TestCtx{};
     var a = Session.init(testing.allocator, .{ .sender_comp_id = "A", .target_comp_id = "B" }, callbacksFor(&ic));
@@ -447,15 +512,30 @@ test "resend request is answered with a gap fill" {
     defer b.deinit();
     try connectedPair(&a, &b);
 
-    try a.send(5, "2", &.{ .{ .tag = 7, .value = @constCast("1") }, .{ .tag = 16, .value = @constCast("0") } });
-    try pump(&a, &b, 5);
+    // b sent seq 1 (Logon, admin) then an app message (seq 2).
+    try b.sendApp(1_000, "8", &.{.{ .tag = 55, .value = @constCast("IBM") }});
+    while (b.takeOutbound()) |f| testing.allocator.free(f);
+
+    try a.send(5_000, "2", &.{ .{ .tag = 7, .value = @constCast("1") }, .{ .tag = 16, .value = @constCast("0") } });
+    try pump(&a, &b, 5_000);
+
     const fill = b.takeOutbound().?;
     defer testing.allocator.free(fill);
-    var parsed = try Message.parse(testing.allocator, fill);
-    defer parsed.deinit();
-    try testing.expectEqualStrings("4", parsed.get(35).?);
-    try testing.expectEqualStrings("Y", parsed.get(123).?);
-    try testing.expectEqualStrings("Y", parsed.get(43).?);
-    try testing.expectEqualStrings("1", parsed.get(34).?);
+    var fm = try Message.parse(testing.allocator, fill);
+    defer fm.deinit();
+    try testing.expectEqualStrings("4", fm.get(35).?);
+    try testing.expectEqualStrings("Y", fm.get(123).?);
+    try testing.expectEqualStrings("1", fm.get(34).?);
+    try testing.expectEqualStrings("2", fm.get(36).?);
+
+    const resent = b.takeOutbound().?;
+    defer testing.allocator.free(resent);
+    var rm = try Message.parse(testing.allocator, resent);
+    defer rm.deinit();
+    try testing.expectEqualStrings("8", rm.get(35).?);
+    try testing.expectEqualStrings("2", rm.get(34).?);
+    try testing.expectEqualStrings("Y", rm.get(43).?);
+    try testing.expectEqualStrings("IBM", rm.get(55).?);
+    try testing.expect(rm.get(122) != null);
     try testing.expectEqual(@as(u64, 3), b.next_sender_seq);
 }

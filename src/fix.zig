@@ -3,6 +3,8 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const session = @import("session.zig");
+pub const Session = session.Session;
+pub const Framer = @import("framer.zig").Framer;
 const soh: u8 = 1;
 
 pub const Message = struct {
@@ -254,4 +256,5 @@ test "requires a non-empty message type field" {
 
 test {
     _ = session;
+    _ = @import("framer.zig");
 }
