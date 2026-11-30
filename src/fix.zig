@@ -1,6 +1,8 @@
 const std = @import("std");
 
 const Allocator = std.mem.Allocator;
+
+pub const session = @import("session.zig");
 const soh: u8 = 1;
 
 pub const Message = struct {
@@ -248,4 +250,8 @@ test "requires a non-empty message type field" {
 
     try message.add(35, "");
     try std.testing.expectError(error.InvalidMessage, message.encode(std.testing.allocator));
+}
+
+test {
+    _ = session;
 }
